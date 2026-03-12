@@ -1,0 +1,12 @@
+[package]
+name = "cpu"
+description = "cpu"
+license-file = "LICENSE"
+version = "0.1.0"
+edition = "2024"
+
+repository = "https://github.com/ax-x2/cpu"
+homepage = "https://1000x.sh"
+
+[dependencies]
+libc = "0.2.177"
