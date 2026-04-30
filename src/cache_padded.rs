@@ -91,3 +91,26 @@ impl<T> From<T> for CachePadded<T> {
         Self::new(value)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CACHE_LINE_SIZE, CachePadded};
+    use core::mem::{align_of, size_of};
+
+    #[test]
+    fn aligns_to_cache_line() {
+        assert_eq!(align_of::<CachePadded<u8>>(), CACHE_LINE_SIZE);
+    }
+
+    #[test]
+    fn size_is_cache_line_multiple() {
+        assert_eq!(size_of::<CachePadded<u8>>() % CACHE_LINE_SIZE, 0);
+        assert_eq!(size_of::<CachePadded<[u8; 65]>>() % CACHE_LINE_SIZE, 0);
+    }
+
+    #[test]
+    fn derefs_to_inner_value() {
+        let padded = CachePadded::new(11u32);
+        assert_eq!(*padded, 11);
+    }
+}

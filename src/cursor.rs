@@ -129,7 +129,38 @@ impl core::fmt::Debug for Cursor {
     }
 }
 
-// safety: cursor safe to send between threads
-unsafe impl Send for Cursor {}
-// safety: cursor uses atomic operations for all mutations
-unsafe impl Sync for Cursor {}
+#[cfg(test)]
+mod tests {
+    use super::{Cursor, INITIAL_CURSOR_VALUE};
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn starts_at_initial_value() {
+        let cursor = Cursor::new();
+        assert_eq!(cursor.value(), INITIAL_CURSOR_VALUE);
+    }
+
+    #[test]
+    fn increments_and_adds_sequences() {
+        let cursor = Cursor::with_value(0);
+        assert_eq!(cursor.increment(), 1);
+        assert_eq!(cursor.add(4), 5);
+        assert_eq!(cursor.value(), 5);
+    }
+
+    #[test]
+    fn compare_exchange_reports_actual_value() {
+        let cursor = Cursor::with_value(7);
+
+        assert_eq!(cursor.compare_exchange(6, 8), Err(7));
+        assert_eq!(cursor.compare_exchange(7, 8), Ok(7));
+        assert_eq!(cursor.value(), 8);
+    }
+
+    #[test]
+    fn exposes_underlying_atomic() {
+        let cursor = Cursor::new();
+        cursor.as_atomic().store(42, Ordering::Release);
+        assert_eq!(cursor.value(), 42);
+    }
+}

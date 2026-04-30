@@ -164,7 +164,8 @@ impl Default for BackoffWait {
 
 impl WaitStrategy for BackoffWait {
     fn wait_for(&self, target: i64, cursor: &AtomicI64) -> i64 {
-        let mut spins = self.initial_spins;
+        let max_spins = self.max_spins.max(1);
+        let mut spins = self.initial_spins.max(1).min(max_spins);
 
         loop {
             // spin for current iteration count
@@ -176,13 +177,43 @@ impl WaitStrategy for BackoffWait {
                 hint::spin_loop();
             }
 
-            // exponential backoff
-            spins = (spins.saturating_mul(2)).min(self.max_spins);
-
-            // yield after max spins reached
-            if spins >= self.max_spins {
+            if spins >= max_spins {
                 std::thread::yield_now();
+            } else {
+                spins = spins.saturating_mul(2).min(max_spins);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BackoffWait, BusySpinWait, SpinLoopHintWait, WaitStrategy, YieldingWait};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    use std::thread;
+
+    #[test]
+    fn wait_strategies_return_when_target_is_already_visible() {
+        let cursor = AtomicI64::new(3);
+
+        assert_eq!(BusySpinWait.wait_for(2, &cursor), 3);
+        assert_eq!(SpinLoopHintWait.wait_for(2, &cursor), 3);
+        assert_eq!(YieldingWait::new(0).wait_for(2, &cursor), 3);
+        assert_eq!(BackoffWait::new(0, 8).wait_for(2, &cursor), 3);
+    }
+
+    #[test]
+    fn backoff_with_zero_initial_spins_observes_progress() {
+        let cursor = Arc::new(AtomicI64::new(0));
+        let waiter_cursor = Arc::clone(&cursor);
+
+        let waiter = thread::spawn(move || BackoffWait::new(0, 8).wait_for(1, &waiter_cursor));
+
+        cursor.store(1, Ordering::Release);
+
+        assert_eq!(waiter.join().unwrap(), 1);
     }
 }
