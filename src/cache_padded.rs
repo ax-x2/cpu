@@ -9,31 +9,31 @@
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
+/// Fixed padding granularity; not a runtime measurement of this machine's cache.
 pub const CACHE_LINE_SIZE: usize = 64;
 
-// pads and aligns value to 64-byte boundary
-// reduces false sharing by ensuring adjacent CachePadded<T> values don't share cache lines
-//
-// guarantees:
-// - alignment 64
-// - value field at offset 0
-// - size rounded up to multiple of 64
+/// Pads/aligns a value to at least 64 bytes, preserving any greater T alignment.
+/// Nonzero-sized instances have size rounded to a multiple of that alignment.
+/// This is a fixed layout choice, not a claim about every CPU's cache geometry.
 #[repr(C, align(64))]
 pub struct CachePadded<T> {
     value: T,
 }
 
 impl<T> CachePadded<T> {
+    /// Wraps a value without heap allocation.
     #[inline]
     pub const fn new(value: T) -> Self {
         Self { value }
     }
 
+    /// Returns the owned value.
     #[inline]
     pub fn into_inner(self) -> T {
         self.value
     }
 
+    /// Borrows the value exclusively.
     #[inline]
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.value

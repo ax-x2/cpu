@@ -1,12 +1,16 @@
 [package]
 name = "cpu"
-description = "cpu"
+description = "Linux CPU affinity, topology, preferred-core placement and explicit IRQ control"
 license-file = "LICENSE"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
+rust-version = "1.87"
 
 repository = "https://github.com/ax-x2/cpu"
 homepage = "https://1000x.sh"
 
 [dependencies]
-libc = "0.2.177"
+libc = "0.2.190"
+
+[dev-dependencies]
+tempfile = "3"

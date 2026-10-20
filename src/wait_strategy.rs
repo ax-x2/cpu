@@ -1,40 +1,28 @@
-// wait strategies for inter-thread coordination
-// determines how consumer waits for producer to make data available
-// each strategy trades off between latency and cpu usage
-//
-// | strategy             | latency  | cpu      | use case                       |
-// |----------------------|----------|----------|--------------------------------|
-// | BusySpinWait         | lowest   | highest  | isolated cores, low-latency    |
-// | SpinLoopHintWait     | low      | high     | general low-latency            |
-// | YieldingWait         | moderate | low      | shared cores                   |
-// | BackoffWait          | variable | adaptive | variable load scenarios        |
+//! Explicit blocking policies for sequence coordination.
+//!
+//! Every `wait_for` may wait indefinitely if the producer stops. Yielding enters
+//! the scheduler and has no wall-clock completion bound. For finite work, poll
+//! the cursor within the application's scheduling budget instead. Spin policy
+//! performance depends on the CPU, SMT placement, and workload.
 
 use core::hint;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+/// Initial sequence before any event is published.
 pub const INITIAL_SEQUENCE: i64 = -1;
 
-// strategy for waiting on sequence cursor to reach target value
-// implementations determine trade-off between latency and cpu usage
+/// Blocking sequence wait policy. No timeout, cancellation, or queue is implied.
 pub trait WaitStrategy: Send + Sync {
-    // wait until cursor reaches or exceeds target sequence
-    // returns current sequence value when >= target
+    /// Acquires and returns a sequence at least `target`, potentially indefinitely.
+    /// Signed comparisons require the caller to avoid sequence exhaustion.
     fn wait_for(&self, target: i64, cursor: &AtomicI64) -> i64;
 
-    // optional signal that producer made progress
-    // used by blocking strategies to wake waiters (default no-op)
+    /// Optional progress signal; the provided polling strategies need none.
     #[inline]
     fn signal(&self) {}
 }
 
-// busy-spin wait - lowest latency, highest cpu usage
-// continuously polls cursor without yielding or hinting
-// achieves absolute lowest latency but consumes 100% cpu
-//
-// use cases:
-// - isolated cpu cores dedicated to application
-// - extreme low-latency requirements (sub-microsecond)
-// - when cpu usage not a concern
+/// Continuously polls with acquire loads, without pause instructions or yielding.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BusySpinWait;
 
@@ -51,15 +39,7 @@ impl WaitStrategy for BusySpinWait {
     }
 }
 
-// spin-loop hint wait - low latency with cpu power hints
-// uses core::hint::spin_loop() to hint cpu we're spin-waiting
-// reduces power consumption and improves performance on hyperthreaded systems
-// by allowing sibling thread to use more resources
-//
-// use cases:
-// - general low-latency scenarios
-// - running on non-isolated cores
-// - good default choice for most applications
+/// Polls with acquire loads and a CPU spin-loop hint after each unsuccessful load.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpinLoopHintWait;
 
@@ -76,14 +56,7 @@ impl WaitStrategy for SpinLoopHintWait {
     }
 }
 
-// yielding wait - moderate latency, lower cpu usage
-// spins for configurable iterations before yielding thread
-// reduces cpu usage vs pure spinning while maintaining reasonable latency
-//
-// use cases:
-// - shared cores with other applications
-// - when cpu efficiency matters more than absolute latency
-// - variable or bursty workloads
+/// Spins for a configured number of attempts between explicit scheduler yields.
 #[derive(Debug, Clone, Copy)]
 pub struct YieldingWait {
     // number of spin iterations before yielding
@@ -91,8 +64,8 @@ pub struct YieldingWait {
 }
 
 impl YieldingWait {
-    // create new yielding wait strategy
-    // spin_tries: number of spin iterations before yielding to os
+    /// Creates a policy with this many spin hints between yields.
+    /// Zero yields after every unsuccessful load.
     #[inline]
     pub const fn new(spin_tries: u32) -> Self {
         Self { spin_tries }
@@ -126,14 +99,7 @@ impl WaitStrategy for YieldingWait {
     }
 }
 
-// exponential backoff wait - adaptive cpu usage
-// starts with small number of spins and exponentially increases up to maximum, then yields
-// adapts well to varying load patterns
-//
-// use cases:
-// - unknown or highly variable workload patterns
-// - when you need automatic adaptation
-// - production systems with varying load
+/// Exponentially increases spin rounds to a fixed maximum, then yields each round.
 #[derive(Debug, Clone, Copy)]
 pub struct BackoffWait {
     // initial number of spin iterations
@@ -143,11 +109,18 @@ pub struct BackoffWait {
 }
 
 impl BackoffWait {
-    // create new backoff wait strategy
-    // initial_spins: starting number of spin iterations
-    // max_spins: maximum spins before yielding (exponentially approached)
+    /// Normalizes zero parameters to one and caps initial spins at the maximum.
+    /// Configuration is normalized once here, outside the wait path.
     #[inline]
     pub const fn new(initial_spins: u32, max_spins: u32) -> Self {
+        let max_spins = if max_spins == 0 { 1 } else { max_spins };
+        let initial_spins = if initial_spins == 0 {
+            1
+        } else if initial_spins > max_spins {
+            max_spins
+        } else {
+            initial_spins
+        };
         Self {
             initial_spins,
             max_spins,
@@ -164,8 +137,8 @@ impl Default for BackoffWait {
 
 impl WaitStrategy for BackoffWait {
     fn wait_for(&self, target: i64, cursor: &AtomicI64) -> i64 {
-        let max_spins = self.max_spins.max(1);
-        let mut spins = self.initial_spins.max(1).min(max_spins);
+        let max_spins = self.max_spins;
+        let mut spins = self.initial_spins;
 
         loop {
             // spin for current iteration count
@@ -203,6 +176,16 @@ mod tests {
         assert_eq!(SpinLoopHintWait.wait_for(2, &cursor), 3);
         assert_eq!(YieldingWait::new(0).wait_for(2, &cursor), 3);
         assert_eq!(BackoffWait::new(0, 8).wait_for(2, &cursor), 3);
+    }
+
+    #[test]
+    fn backoff_normalizes_zero_and_extreme_configuration_once() {
+        const ZERO: BackoffWait = BackoffWait::new(0, 0);
+        assert_eq!((ZERO.initial_spins, ZERO.max_spins), (1, 1));
+        let capped = BackoffWait::new(u32::MAX, 2);
+        assert_eq!((capped.initial_spins, capped.max_spins), (2, 2));
+        let large = BackoffWait::new(0, u32::MAX);
+        assert_eq!((large.initial_spins, large.max_spins), (1, u32::MAX));
     }
 
     #[test]

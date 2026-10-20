@@ -1,3 +1,4 @@
+//! Memory-ordering fences and CPU spin-loop hints.
 // memory fence operations
 //
 // notes:
@@ -8,27 +9,25 @@
 
 use core::sync::atomic::{Ordering, fence};
 
-// acquire fence - prevents subsequent ops from reordering before fence
+/// Acquire fence; requires a matching atomic synchronization protocol.
 #[inline(always)]
 pub fn fence_acquire() {
     fence(Ordering::Acquire);
 }
 
-// release fence - prevents prior ops from reordering after fence
+/// Release fence; requires a matching atomic synchronization protocol.
 #[inline(always)]
 pub fn fence_release() {
     fence(Ordering::Release);
 }
 
-// acquire-release fence - prevents reordering in both directions
+/// Acquire/release fence, participating in Rust's atomic synchronization rules.
 #[inline(always)]
 pub fn fence_acq_rel() {
     fence(Ordering::AcqRel);
 }
 
-// cpu spin-loop hint - use inside tight spin-wait loops
-// not a memory fence, reduces power and improves smt/ht friendliness
-// maps to PAUSE on x86/x86_64
+/// CPU spin-loop hint (PAUSE on x86); does not establish memory ordering.
 #[inline(always)]
 pub fn cpu_pause() {
     core::hint::spin_loop();

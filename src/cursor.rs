@@ -16,18 +16,23 @@
 use crate::cache_padded::CachePadded;
 use core::sync::atomic::{AtomicI64, Ordering};
 
+/// Initial sequence before any event is published.
 pub const INITIAL_CURSOR_VALUE: i64 = -1;
 
-// atomic sequence cursor with cache-line padding
-// represents last sequence processed (published for producers, consumed for consumers)
-// cache-padded to prevent false sharing
+/// Cache-padded atomic sequence for caller-owned ring coordination.
+///
+/// A single writer can publish payloads with [`Self::set`]; readers acquire them
+/// with [`Self::value`]. RMW claims do not publish payloads written afterward.
+/// Multi-producer completion and queue capacity belong to the caller.
+/// Arithmetic wraps explicitly, but signed sequence comparisons are not
+/// wrap-aware: reset while quiescent before exhausting the sequence space.
 #[repr(C)]
 pub struct Cursor {
     sequence: CachePadded<AtomicI64>,
 }
 
 impl Cursor {
-    // create cursor at initial position (-1)
+    /// Creates a cursor before its first published event (-1).
     #[inline]
     pub const fn new() -> Self {
         Self {
@@ -35,7 +40,7 @@ impl Cursor {
         }
     }
 
-    // create cursor starting at specific sequence
+    /// Creates a cursor at a caller-selected sequence.
     #[inline]
     pub const fn with_value(sequence: i64) -> Self {
         Self {
@@ -43,72 +48,60 @@ impl Cursor {
         }
     }
 
-    // get current sequence with acquire ordering
-    // ensures all writes by thread that set this sequence are visible
+    /// Loads with acquire ordering for release/acquire publication.
     #[inline(always)]
     pub fn value(&self) -> i64 {
         self.sequence.load(Ordering::Acquire)
     }
 
-    // set sequence with release ordering
-    // ensures all prior writes are visible to threads that read with acquire
-    // use when publishing data - write data first, then set cursor
+    /// Publishes a sequence with release ordering, after writing its payload.
     #[inline(always)]
     pub fn set(&self, sequence: i64) {
         self.sequence.store(sequence, Ordering::Release);
     }
 
-    // atomically increment cursor and return new value
-    // uses acqrel ordering for visibility of prior writes and increment
-    // used by producers to claim next sequence
+    /// Adds one with AcqRel ordering and returns the wrapping result.
+    /// This is an RMW claim, not publication of a future payload.
     #[inline(always)]
     pub fn increment(&self) -> i64 {
-        self.sequence.fetch_add(1, Ordering::AcqRel) + 1
+        self.sequence.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
-    // atomically add value and return new sequence
-    // uses acqrel ordering, useful for batch claims
+    /// Adds a delta with AcqRel ordering and returns the wrapping result.
     #[inline(always)]
     pub fn add(&self, delta: i64) -> i64 {
-        self.sequence.fetch_add(delta, Ordering::AcqRel) + delta
+        self.sequence
+            .fetch_add(delta, Ordering::AcqRel)
+            .wrapping_add(delta)
     }
 
-    // compare-and-swap for multi-producer coordination
-    // atomically updates cursor from current to new
-    // returns Ok(current) on success, Err(actual) on failure
-    // uses acqrel/acquire ordering
+    /// Compares/exchanges with AcqRel success and acquire failure ordering.
     #[inline(always)]
     pub fn compare_exchange(&self, current: i64, new: i64) -> Result<i64, i64> {
         self.sequence
             .compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
     }
 
-    // compare-and-swap with weak semantics (may spuriously fail)
-    // more efficient in retry loops on some architectures
+    /// Weak compare/exchange with AcqRel/acquire ordering; may fail spuriously.
     #[inline(always)]
     pub fn compare_exchange_weak(&self, current: i64, new: i64) -> Result<i64, i64> {
         self.sequence
             .compare_exchange_weak(current, new, Ordering::AcqRel, Ordering::Acquire)
     }
 
-    // get sequence with relaxed ordering - no memory ordering guarantees
-    // use only when:
-    // - polling and don't need immediate visibility
-    // - will verify with acquire load later
-    // - performance critical and eventual consistency ok
+    /// Loads relaxed, without establishing visibility of a published payload.
     #[inline(always)]
     pub fn value_relaxed(&self) -> i64 {
         self.sequence.load(Ordering::Relaxed)
     }
 
-    // set sequence with relaxed ordering - no memory ordering guarantees
+    /// Stores relaxed, without publishing a payload to acquire readers.
     #[inline(always)]
     pub fn set_relaxed(&self, sequence: i64) {
         self.sequence.store(sequence, Ordering::Relaxed);
     }
 
-    // get reference to underlying AtomicI64
-    // useful for custom atomic operations or wait strategies
+    /// Borrows the atomic for caller-owned coordination or wait strategies.
     #[inline]
     pub fn as_atomic(&self) -> &AtomicI64 {
         &self.sequence
@@ -162,5 +155,35 @@ mod tests {
         let cursor = Cursor::new();
         cursor.as_atomic().store(42, Ordering::Release);
         assert_eq!(cursor.value(), 42);
+    }
+
+    #[test]
+    fn arithmetic_return_and_atomic_wrap_together() {
+        let cursor = Cursor::with_value(i64::MAX);
+        assert_eq!(cursor.increment(), i64::MIN);
+        assert_eq!(cursor.value(), i64::MIN);
+        assert_eq!(cursor.add(-1), i64::MAX);
+        assert_eq!(cursor.value(), i64::MAX);
+        assert_eq!(cursor.add(i64::MAX), -2);
+        assert_eq!(cursor.value(), -2);
+    }
+
+    #[test]
+    fn release_acquire_publishes_prior_writes() {
+        use std::{
+            sync::{Arc, atomic::AtomicUsize},
+            thread,
+        };
+        let state = Arc::new((Cursor::new(), AtomicUsize::new(0)));
+        let writer_state = state.clone();
+        let writer = thread::spawn(move || {
+            writer_state.1.store(42, Ordering::Relaxed);
+            writer_state.0.set(0);
+        });
+        while state.0.value() < 0 {
+            std::hint::spin_loop();
+        }
+        assert_eq!(state.1.load(Ordering::Relaxed), 42);
+        writer.join().unwrap();
     }
 }

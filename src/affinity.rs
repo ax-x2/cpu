@@ -1,327 +1,257 @@
-// core cpu affinity operations
+//! Linux thread affinity. Availability and permissions are enforced by the kernel.
 
-use crate::error::CpuAffinityError;
+use std::{fmt, io, mem};
 
-#[cfg(target_os = "linux")]
-use std::{fs, io};
+pub(crate) const CPU_SETSIZE: usize = libc::CPU_SETSIZE as usize;
+// Some older musl headers report a smaller CPU_SETSIZE than the Rust libc
+// struct's storage. Pass only the advertised capacity, so getaffinity cannot
+// succeed with high bits that CpuId/iter would otherwise be unable to represent.
+const MASK_BYTES: usize = CPU_SETSIZE.div_ceil(8);
+const _: () = assert!(MASK_BYTES <= mem::size_of::<libc::cpu_set_t>());
 
-// maximum cpu id that can be used with CPU_SET
-// standard linux value in glibc - fixed at 1024 across major distros
-#[cfg(target_os = "linux")]
-const CPU_SETSIZE: usize = 1024;
-
-#[cfg(target_os = "linux")]
+/// A Linux thread ID. Zero addresses the calling thread in affinity operations.
 pub type ThreadId = libc::pid_t;
 
-#[cfg(not(target_os = "linux"))]
-pub type ThreadId = i32;
+/// A logical CPU ID representable by this target's fixed libc affinity mask.
+///
+/// Construction checks representation only; the CPU need not be online or allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct CpuId(pub(crate) usize);
 
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CpuListInfo {
-    max_id: usize,
-    count: usize,
-}
-
-// get thread id for the calling thread.
-#[cfg(target_os = "linux")]
-pub fn current_thread_id() -> Result<ThreadId, CpuAffinityError> {
-    let thread_id = unsafe { libc::syscall(libc::SYS_gettid) };
-
-    if thread_id <= 0 {
-        return Err(CpuAffinityError::Io(io::Error::last_os_error()));
+impl CpuId {
+    /// Checks the mask capacity once, without querying the operating system.
+    #[inline]
+    pub fn new(cpu: usize) -> io::Result<Self> {
+        if cpu < CPU_SETSIZE {
+            Ok(Self(cpu))
+        } else {
+            Err(io::Error::from_raw_os_error(libc::EINVAL))
+        }
     }
 
-    Ok(thread_id as ThreadId)
+    /// Returns the kernel-assigned logical CPU number.
+    #[inline]
+    pub const fn get(self) -> usize {
+        self.0
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn current_thread_id() -> Result<ThreadId, CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
-}
+/// Reusable, fixed-size Linux affinity mask with no heap storage.
+///
+/// Capacity is `libc::CPU_SETSIZE`, which depends on the target libc. Building a
+/// mask is explicit; setting an already prepared mask does not rebuild or copy it.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct AffinityMask(libc::cpu_set_t);
 
-// set cpu affinity for a specific thread id.
-#[cfg(target_os = "linux")]
-pub fn set_cpu_affinity(
-    thread_id: ThreadId,
-    cpus: impl IntoIterator<Item = usize>,
-) -> Result<(), CpuAffinityError> {
-    // safety: cpu_set_t is pod type, zero-initialization standard
-    let mut cpu_set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    let mut max_cpu = None;
-    let mut has_cpus = false;
-
-    // validate, deduplicate via CPU_ISSET, and set cpus
-    for cpu in cpus {
-        let max_cpu = *max_cpu.get_or_insert(max_cpu_id()?);
-        if cpu > max_cpu {
-            return Err(CpuAffinityError::InvalidCpu { cpu, max: max_cpu });
-        }
-        if cpu >= CPU_SETSIZE {
-            return Err(CpuAffinityError::InvalidCpu {
-                cpu,
-                max: CPU_SETSIZE - 1,
-            });
-        }
-
-        // safety: CPU_ISSET safe after validation
-        if unsafe { libc::CPU_ISSET(cpu, &cpu_set) } {
-            continue;
-        }
-
-        // safety: validated cpu within range
-        unsafe {
-            libc::CPU_SET(cpu, &mut cpu_set);
-        }
-        has_cpus = true;
+impl AffinityMask {
+    /// Creates an empty mask. Linux rejects it when used to set affinity.
+    #[inline]
+    pub const fn new() -> Self {
+        // SAFETY: cpu_set_t is an integer bitset; all-zero means no CPUs.
+        Self(unsafe { mem::zeroed() })
     }
 
-    if !has_cpus {
-        return Err(CpuAffinityError::EmptyCpuList);
+    /// Sets a CPU bit. Inserting the same CPU again has no additional effect.
+    #[inline]
+    pub fn insert(&mut self, cpu: CpuId) {
+        // SAFETY: CpuId is only constructed for indices below CPU_SETSIZE.
+        unsafe { libc::CPU_SET(cpu.0, &mut self.0) };
     }
 
-    // safety: sched_setaffinity safe with valid parameters
-    let result = unsafe {
-        libc::sched_setaffinity(thread_id, std::mem::size_of::<libc::cpu_set_t>(), &cpu_set)
-    };
-
-    if result != 0 {
-        return Err(CpuAffinityError::Io(io::Error::last_os_error()));
+    /// Tests one validated CPU bit without allocation or a syscall.
+    #[inline]
+    pub fn contains(&self, cpu: CpuId) -> bool {
+        // SAFETY: CpuId is representable by this mask.
+        unsafe { libc::CPU_ISSET(cpu.0, &self.0) }
     }
 
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn set_cpu_affinity(
-    _thread_id: ThreadId,
-    _cpus: impl IntoIterator<Item = usize>,
-) -> Result<(), CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
-}
-
-// set cpu affinity for the calling thread.
-#[cfg(target_os = "linux")]
-pub fn set_current_thread_affinity(
-    cpus: impl IntoIterator<Item = usize>,
-) -> Result<(), CpuAffinityError> {
-    set_cpu_affinity(0, cpus)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn set_current_thread_affinity(
-    _cpus: impl IntoIterator<Item = usize>,
-) -> Result<(), CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
-}
-
-// set cpu affinity for a specific thread id.
-pub fn set_thread_affinity(
-    thread_id: ThreadId,
-    cpus: impl IntoIterator<Item = usize>,
-) -> Result<(), CpuAffinityError> {
-    set_cpu_affinity(thread_id, cpus)
-}
-
-#[cfg(target_os = "linux")]
-pub fn for_each_online_cpu(mut visit: impl FnMut(usize)) -> Result<(), CpuAffinityError> {
-    if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/online") {
-        let content = content.trim();
-        if parse_cpu_list(content).is_some() {
-            let _ = fold_cpu_list(content, |start, end| {
-                for cpu in start..=end {
-                    visit(cpu);
+    /// Borrows the set CPU IDs in ascending order without allocation.
+    ///
+    /// On 64-bit Linux this skips empty native words and visits set bits only;
+    /// other targets examine at most `libc::CPU_SETSIZE` bits.
+    #[inline]
+    #[cfg(target_pointer_width = "64")]
+    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {
+        const _: () = assert!(CPU_SETSIZE.is_multiple_of(64));
+        const _: () = assert!(mem::align_of::<libc::cpu_set_t>() >= mem::align_of::<u64>());
+        // SAFETY: on 64-bit Linux cpu_set_t is a native u64 word array (GNU,
+        // musl, and uClibc). The initialized mask outlives this shared word view;
+        // its advertised capacity fits the storage. Native word order also
+        // matches CPU_SET on big-endian 64-bit Linux. No mask copy is performed.
+        let words = unsafe {
+            std::slice::from_raw_parts(
+                (&self.0 as *const libc::cpu_set_t).cast::<u64>(),
+                CPU_SETSIZE / 64,
+            )
+        };
+        words.iter().enumerate().flat_map(|(index, &word)| {
+            let mut bits = word;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
                 }
-            });
-            return Ok(());
-        }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(CpuId(index * 64 + bit))
+            })
+        })
     }
 
-    let info = sysconf_cpu_info()?;
-    for cpu in 0..=info.max_id {
-        visit(cpu);
+    /// Borrows set CPU IDs in ascending order without allocation.
+    #[inline]
+    #[cfg(not(target_pointer_width = "64"))]
+    pub fn iter(&self) -> impl Iterator<Item = CpuId> + '_ {
+        (0..CPU_SETSIZE).filter_map(|cpu| {
+            // SAFETY: the loop bounds guarantee a representable index.
+            unsafe { libc::CPU_ISSET(cpu, &self.0) }.then_some(CpuId(cpu))
+        })
     }
-    Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn for_each_online_cpu(_visit: impl FnMut(usize)) -> Result<(), CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
-}
-
-// get maximum cpu id on system (online cpus only)
-#[cfg(target_os = "linux")]
-pub fn max_cpu_id() -> Result<usize, CpuAffinityError> {
-    Ok(online_cpu_info()?.max_id)
-}
-
-#[cfg(target_os = "linux")]
-fn online_cpu_info() -> Result<CpuListInfo, CpuAffinityError> {
-    if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/online")
-        && let Some(info) = parse_cpu_list(content.trim())
-    {
-        return Ok(info);
+impl Default for AffinityMask {
+    fn default() -> Self {
+        Self::new()
     }
-
-    sysconf_cpu_info()
 }
 
-#[cfg(target_os = "linux")]
-fn sysconf_cpu_info() -> Result<CpuListInfo, CpuAffinityError> {
-    let count = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-
-    if count <= 0 {
-        return Err(CpuAffinityError::Io(io::Error::last_os_error()));
+impl PartialEq for AffinityMask {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
     }
-
-    let count = count as usize;
-    Ok(CpuListInfo {
-        max_id: count - 1,
-        count,
-    })
 }
 
-#[cfg(target_os = "linux")]
-fn parse_cpu_list(input: &str) -> Option<CpuListInfo> {
-    fold_cpu_list(input, |_, _| {})
-}
+impl Eq for AffinityMask {}
 
-#[cfg(target_os = "linux")]
-fn fold_cpu_list(mut input: &str, mut range: impl FnMut(usize, usize)) -> Option<CpuListInfo> {
-    input = input.trim();
-    if input.is_empty() {
-        return None;
+impl fmt::Debug for AffinityMask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
     }
+}
 
-    let mut count = 0usize;
-    let mut max_id = 0usize;
+/// Returns the calling thread's Linux TID with one `gettid` syscall.
+///
+/// Linux gettid does not ordinarily fail. The deployment must permit this syscall.
+/// Affinity operations on the calling thread use zero and do not need this call.
+#[inline]
+pub fn current_thread_id() -> ThreadId {
+    // SAFETY: gettid takes no arguments and returns the caller's pid_t.
+    unsafe { libc::syscall(libc::SYS_gettid) as ThreadId }
+}
 
-    for part in input.split(',') {
-        let (start, end) = parse_cpu_range(part.trim())?;
-        let span = end.checked_sub(start)?.checked_add(1)?;
-        count = count.checked_add(span)?;
-        max_id = max_id.max(end);
-        range(start, end);
+/// Sets affinity from logical CPU IDs using a stack mask and one syscall.
+///
+/// `thread_id == 0` selects the calling thread. Duplicate CPU IDs are harmless.
+/// Empty masks and availability, cpuset, permission, and TID errors are handled
+/// by Linux. Success can leave an effective subset of the requested mask.
+/// No sysfs reads, preflight calls, verification, or retries are performed.
+///
+/// ```no_run
+/// use cpu::{CpuId, set_cpu_affinity};
+/// # fn main() -> std::io::Result<()> {
+/// set_cpu_affinity(0, &[CpuId::new(2)?])?;
+/// # Ok(())
+/// # }
+/// ```
+#[inline]
+pub fn set_cpu_affinity(thread_id: ThreadId, cpus: &[CpuId]) -> io::Result<()> {
+    let mut mask = AffinityMask::new();
+    for &cpu in cpus {
+        mask.insert(cpu);
     }
-
-    Some(CpuListInfo { max_id, count })
+    set_cpu_affinity_mask(thread_id, &mask)
 }
 
-#[cfg(target_os = "linux")]
-fn parse_cpu_range(input: &str) -> Option<(usize, usize)> {
-    if input.is_empty() {
-        return None;
+/// Applies a prepared mask with one syscall, without allocation or rebuilding it.
+///
+/// Uses the same kernel semantics as [`set_cpu_affinity`]. The mask is borrowed
+/// and is not modified. Keep a remote target thread alive until the call returns.
+#[inline]
+pub fn set_cpu_affinity_mask(thread_id: ThreadId, mask: &AffinityMask) -> io::Result<()> {
+    // SAFETY: the initialized mask is valid for its exact byte size.
+    let result = unsafe { libc::sched_setaffinity(thread_id, MASK_BYTES, &mask.0) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-
-    let (start, end) = match input.split_once('-') {
-        Some((start, end)) => (
-            start.trim().parse::<usize>().ok()?,
-            end.trim().parse::<usize>().ok()?,
-        ),
-        None => {
-            let cpu = input.parse::<usize>().ok()?;
-            (cpu, cpu)
-        }
-    };
-
-    (start <= end).then_some((start, end))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn max_cpu_id() -> Result<usize, CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
+/// Reads affinity into caller-owned storage with one syscall and no allocation.
+///
+/// Zero selects the calling thread. Inspect the output only after success;
+/// contents are unspecified after failure. A kernel mask larger than the fixed
+/// storage returns Linux's `EINVAL`; there is no automatic buffer growth/probing.
+#[inline]
+pub fn cpu_affinity_mask(thread_id: ThreadId, mask: &mut AffinityMask) -> io::Result<()> {
+    // SAFETY: libc writes at most the supplied size and initializes the returned
+    // affinity mask, including clearing unused trailing bytes on success.
+    let result = unsafe { libc::sched_getaffinity(thread_id, MASK_BYTES, &mut mask.0) };
+    if result == -1 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
-// get total number of online cpus on system
-// returns count of online logical cpus (includes hyperthreads)
-#[cfg(target_os = "linux")]
-pub fn cpu_count() -> Result<usize, CpuAffinityError> {
-    Ok(online_cpu_info()?.count)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn cpu_count() -> Result<usize, CpuAffinityError> {
-    Err(CpuAffinityError::NotSupported)
+/// Returns the thread's current effective affinity in ascending order.
+///
+/// Capture before narrowing a worker. This is not every CPU to which the
+/// thread could expand its mask within its cpuset.
+/// This startup convenience allocates a vector. Use [`cpu_affinity_mask`] when
+/// querying repeatedly or when caller-owned output storage is required.
+pub fn cpu_affinity(thread_id: ThreadId) -> io::Result<Vec<CpuId>> {
+    let mut mask = AffinityMask::new();
+    cpu_affinity_mask(thread_id, &mut mask)?;
+    // SAFETY: every byte of the mask is initialized.
+    let count = unsafe { libc::CPU_COUNT(&mask.0) } as usize;
+    let mut cpus = Vec::with_capacity(count);
+    cpus.extend(mask.iter());
+    Ok(cpus)
 }
 
 #[cfg(test)]
-#[cfg(target_os = "linux")]
 mod tests {
-    use super::{CpuListInfo, ThreadId, current_thread_id, parse_cpu_list, set_cpu_affinity};
-    use crate::CpuAffinityError;
-    use core::mem::size_of;
-    use std::{sync::mpsc, thread};
+    use super::*;
 
     #[test]
-    fn parses_single_cpu() {
+    fn cpu_id_checks_only_representation() {
+        assert_eq!(CpuId::new(CPU_SETSIZE - 1).unwrap().get(), CPU_SETSIZE - 1);
+        for id in [CPU_SETSIZE, usize::MAX] {
+            assert_eq!(
+                CpuId::new(id).unwrap_err().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+        }
+    }
+
+    #[test]
+    fn mask_iteration_is_sorted_and_duplicates_are_idempotent() {
+        let mut mask = AffinityMask::new();
+        for id in [CPU_SETSIZE - 1, 1, 0, 1] {
+            mask.insert(CpuId::new(id).unwrap());
+        }
         assert_eq!(
-            parse_cpu_list("0"),
-            Some(CpuListInfo {
-                max_id: 0,
-                count: 1
-            })
+            mask.iter().map(CpuId::get).collect::<Vec<_>>(),
+            [0, 1, CPU_SETSIZE - 1]
         );
+        assert_eq!(AffinityMask::new().iter().count(), 0);
     }
 
     #[test]
-    fn parses_dense_range() {
-        assert_eq!(
-            parse_cpu_list("0-3"),
-            Some(CpuListInfo {
-                max_id: 3,
-                count: 4
-            })
-        );
-    }
-
-    #[test]
-    fn parses_sparse_ranges() {
-        assert_eq!(
-            parse_cpu_list("0-3,8-11"),
-            Some(CpuListInfo {
-                max_id: 11,
-                count: 8
-            })
-        );
-    }
-
-    #[test]
-    fn rejects_invalid_ranges() {
-        assert_eq!(parse_cpu_list("3-1"), None);
-        assert_eq!(parse_cpu_list(""), None);
-        assert_eq!(parse_cpu_list("0-3,"), None);
-    }
-
-    #[test]
-    fn set_cpu_affinity_rejects_empty_cpu_list_before_syscall() {
-        assert!(matches!(
-            set_cpu_affinity(current_thread_id().unwrap(), []),
-            Err(CpuAffinityError::EmptyCpuList)
-        ));
-    }
-
-    #[test]
-    fn thread_id_matches_linux_pid_type() {
-        assert_eq!(size_of::<ThreadId>(), size_of::<libc::pid_t>());
-    }
-
-    #[test]
-    fn current_thread_id_is_positive() {
-        assert!(current_thread_id().unwrap() > 0);
-    }
-
-    #[test]
-    fn spawned_thread_has_distinct_thread_id() {
-        let main_thread_id = current_thread_id().unwrap();
-        let (sender, receiver) = mpsc::channel();
-
-        let worker = thread::spawn(move || {
-            sender.send(current_thread_id().unwrap()).unwrap();
-        });
-
-        let worker_thread_id = receiver.recv().unwrap();
-        worker.join().unwrap();
-
-        assert_ne!(main_thread_id, worker_thread_id);
+    fn word_iteration_matches_libc_at_word_boundaries_and_for_dense_masks() {
+        for stride in [1, 2, 3, 63, 64, 65] {
+            let mut mask = AffinityMask::new();
+            for id in (0..CPU_SETSIZE).step_by(stride) {
+                mask.insert(CpuId::new(id).unwrap());
+            }
+            mask.insert(CpuId::new(CPU_SETSIZE - 1).unwrap());
+            let expected = (0..CPU_SETSIZE)
+                .filter(|&id| unsafe { libc::CPU_ISSET(id, &mask.0) })
+                .map(CpuId)
+                .collect::<Vec<_>>();
+            assert_eq!(mask.iter().collect::<Vec<_>>(), expected);
+        }
     }
 }
